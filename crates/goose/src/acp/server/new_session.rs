@@ -1,5 +1,5 @@
 use crate::acp::custom_requests::GooseExtension;
-use crate::acp::server::{meta_string, validate_absolute_cwd, ResultExt};
+use crate::acp::server::{meta_string, meta_tags, validate_absolute_cwd, ResultExt};
 use crate::agents::ExtensionLoadResult;
 use crate::config::{Config, GooseMode};
 use crate::model_config::resolve_provider_and_model_config;
@@ -10,8 +10,8 @@ use crate::session::{ExtensionData, Session, SessionType};
 use super::AcpConnection;
 use agent_client_protocol::schema::v1::{Meta, NewSessionRequest, NewSessionResponse, SessionId};
 use agent_client_protocol::{Client, ConnectionTo};
-use goose_providers::model::ModelConfig;
-use goose_providers::thinking::ThinkingEffortSupport;
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::thinking::ThinkingEffortSupport;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::warn;
@@ -29,9 +29,12 @@ struct InitialSessionConfig {
 /// session row after it is created.
 struct NewSessionMetaFields {
     project_id: Option<String>,
+    scheduled_job_id: Option<String>,
     /// Client-supplied title, recorded as user-set so goose's own name
     /// generation leaves it alone. `None` when a recipe title took precedence.
     client_title: Option<String>,
+    /// Client-owned labels that `session/list` can filter on via an index.
+    tags: Vec<(String, String)>,
 }
 
 impl AcpConnection {
@@ -138,16 +141,21 @@ impl AcpConnection {
 
         let recipe_settings = rendered.as_ref().and_then(|r| r.settings.as_ref());
         let requested_provider = meta_string(args.meta.as_ref(), "provider")?;
+        let requested_model = meta_string(args.meta.as_ref(), "model")?;
         if let Some(provider) = recipe_settings
             .and_then(|s| s.goose_provider.as_deref())
             .or(requested_provider.as_deref())
         {
             get_from_registry(provider).await.invalid_params_err()?;
         }
-        let (provider, model_config) =
-            resolve_provider_and_model_config(config, requested_provider, recipe_settings)
-                .await
-                .internal_err_ctx("Failed to resolve provider and model")?;
+        let (provider, model_config) = resolve_provider_and_model_config(
+            config,
+            requested_provider,
+            requested_model,
+            recipe_settings,
+        )
+        .await
+        .internal_err_ctx("Failed to resolve provider and model")?;
 
         let goose_extensions = meta_goose_extensions(args.meta.as_ref())?;
         let recipe_extensions = rendered.as_ref().and_then(|r| r.extensions.as_deref());
@@ -205,6 +213,9 @@ impl AcpConnection {
         if let Some(project_id) = config.meta.project_id {
             builder = builder.project_id(Some(project_id));
         }
+        if let Some(scheduled_job_id) = config.meta.scheduled_job_id {
+            builder = builder.schedule_id(Some(scheduled_job_id));
+        }
         if let Some(client_title) = config.meta.client_title {
             builder = builder.user_provided_name(client_title);
         }
@@ -212,6 +223,13 @@ impl AcpConnection {
             .apply()
             .await
             .internal_err_ctx("Failed to update session")?;
+        if !config.meta.tags.is_empty() {
+            self.services
+                .session_manager
+                .set_session_tags(session_id, &config.meta.tags)
+                .await
+                .internal_err_ctx("Failed to save session tags")?;
+        }
         Ok(())
     }
 
@@ -274,10 +292,12 @@ fn new_session_meta_fields(
         .filter(|title| !title.is_empty());
     Ok(NewSessionMetaFields {
         project_id: meta_string(meta, "projectId")?,
+        scheduled_job_id: meta_string(meta, "scheduledJobId")?,
         // A recipe title is a server-side declaration, so it keeps the
         // precedence it has today and a client title only replaces the
         // "New Chat" fallback.
         client_title: session_title.filter(|_| recipe_title(recipe).is_none()),
+        tags: meta_tags(meta)?,
     })
 }
 

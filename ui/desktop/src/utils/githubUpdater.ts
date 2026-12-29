@@ -3,7 +3,7 @@ import { compareVersions } from 'compare-versions';
 import { z } from 'zod';
 import { spawn } from 'child_process';
 import * as fs from 'fs/promises';
-import { existsSync } from 'fs';
+import { constants as fsConstants, existsSync } from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import log from './logger';
@@ -41,9 +41,19 @@ interface SwapCommand {
   args: string[];
 }
 
+function envWithoutPSModulePath() {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')
+  );
+}
+
 function runCommand(command: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'ignore', windowsHide: true });
+    const child = spawn(command, args, {
+      stdio: 'ignore',
+      windowsHide: true,
+      env: envWithoutPSModulePath(),
+    });
     child.on('error', reject);
     child.on('close', (code) => {
       if (code === 0) {
@@ -61,6 +71,37 @@ function powershellQuote(value: string): string {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function installFailurePath(): string {
+  return path.join(app.getPath('userData'), 'install-failure.txt');
+}
+
+export async function takeInstallFailure(): Promise<string | null> {
+  const failurePath = installFailurePath();
+  const reason = await fs.readFile(failurePath, 'utf8').catch((error: { code: string }) => {
+    if (error.code === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  });
+  if (reason === null) {
+    return null;
+  }
+  await fs.rm(failurePath, { force: true });
+  return reason.trim();
+}
+
+export async function isTargetWritable(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath, fsConstants.W_OK);
+    // fs.access can report access even when a Windows ACL blocks creating an entry.
+    const probe = await fs.mkdtemp(path.join(path.dirname(targetPath), '.goose-update-probe-'));
+    await fs.rmdir(probe);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function extractArchive(archivePath: string, destDir: string): Promise<void> {
@@ -291,9 +332,17 @@ async function writeSwapScript(options: {
   relaunchPath: string;
   executableRelativePath: string;
   pid: number;
+  failurePath: string;
 }): Promise<SwapCommand> {
-  const { stagingDir, payloadPath, targetPath, relaunchPath, executableRelativePath, pid } =
-    options;
+  const {
+    stagingDir,
+    payloadPath,
+    targetPath,
+    relaunchPath,
+    executableRelativePath,
+    pid,
+    failurePath,
+  } = options;
   // The script deletes its staging directory once it finishes, so the log lives beside that
   // directory to survive cleanup and stay available when diagnosing a failed update.
   const logPath = `${stagingDir}-install.log`;
@@ -313,6 +362,7 @@ async function writeSwapScript(options: {
       // Start-Transcript silently produces no file when it is unavailable, so the log is written
       // directly to keep a failing detached script diagnosable.
       `function Write-Log($message) { try { Add-Content -LiteralPath ${powershellQuote(logPath)} -Value $message } catch {} }`,
+      `function Write-Failure($message) { Write-Log $message; try { Set-Content -LiteralPath ${powershellQuote(failurePath)} -Value $message -Encoding UTF8 } catch {} }`,
       `Write-Log "swap starting for pid ${pid}"`,
       // A process object reports HasExited once the app is gone, which distinguishes a live app
       // from the handle that lingers briefly after exit.
@@ -331,8 +381,21 @@ async function writeSwapScript(options: {
       `}`,
       `Write-Log 'app has exited; swapping install'`,
       `Remove-Item -LiteralPath ${powershellQuote(backupPath)} -Recurse -Force -ErrorAction SilentlyContinue`,
-      `Move-Item -LiteralPath ${powershellQuote(targetPath)} -Destination ${powershellQuote(backupPath)} -Force`,
-      `if (Test-Path -LiteralPath ${powershellQuote(targetPath)}) { throw 'Could not move previous install aside' }`,
+      `$moveAttempt = 0`,
+      `while ($true) {`,
+      `  try {`,
+      `    Move-Item -LiteralPath ${powershellQuote(targetPath)} -Destination ${powershellQuote(backupPath)} -Force -ErrorAction Stop`,
+      `    break`,
+      `  } catch {`,
+      `    $moveAttempt = $moveAttempt + 1`,
+      `    if ($moveAttempt -ge 20) {`,
+      `      Write-Failure "Goose could not move its current install aside, so the update was not applied: $_"`,
+      `      Start-Process -FilePath ${powershellQuote(relaunchPath)}`,
+      `      exit 1`,
+      `    }`,
+      `    Start-Sleep -Milliseconds 500`,
+      `  }`,
+      `}`,
       `try {`,
       `  New-Item -ItemType Directory -Path ${powershellQuote(targetPath)} -Force -ErrorAction Stop | Out-Null`,
       `  $payloadEntries = (Get-ChildItem -LiteralPath ${powershellQuote(payloadPath)} -Force).FullName`,
@@ -342,6 +405,7 @@ async function writeSwapScript(options: {
       `  if (-not (Test-Path -LiteralPath ${installedExe})) { throw 'Updated install is missing its executable' }`,
       `  Remove-Item -LiteralPath ${powershellQuote(backupPath)} -Recurse -Force -ErrorAction SilentlyContinue`,
       `} catch {`,
+      `  Write-Failure "Goose could not copy the new install: $_"`,
       `  Remove-Item -LiteralPath ${powershellQuote(targetPath)} -Recurse -Force -ErrorAction SilentlyContinue`,
       `  Move-Item -LiteralPath ${powershellQuote(backupPath)} -Destination ${powershellQuote(targetPath)} -Force`,
       `}`,
@@ -352,9 +416,19 @@ async function writeSwapScript(options: {
     ].join('\r\n');
 
     await fs.writeFile(scriptPath, script);
+
+    const launcherPath = path.join(stagingDir, 'launch-swap.ps1');
+    const swapArgs = `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${scriptPath}"`;
+    const launcher = [
+      `$ErrorActionPreference = 'Stop'`,
+      `Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -WorkingDirectory ${powershellQuote(path.dirname(stagingDir))} -ArgumentList ${powershellQuote(swapArgs)}`,
+      '',
+    ].join('\r\n');
+    await fs.writeFile(launcherPath, launcher);
+
     return {
       command: 'powershell.exe',
-      args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', launcherPath],
     };
   }
 
@@ -364,6 +438,7 @@ async function writeSwapScript(options: {
   const quotedBackup = shellQuote(backupPath);
   const quotedRelaunch = shellQuote(relaunchPath);
   const quotedInstalledExe = shellQuote(path.join(targetPath, executableRelativePath));
+  const quotedFailure = shellQuote(failurePath);
   const copyCommand =
     process.platform === 'darwin'
       ? `ditto ${quotedPayload} ${quotedTarget}`
@@ -377,6 +452,7 @@ async function writeSwapScript(options: {
     '#!/bin/sh',
     'set -e',
     `exec >> ${shellQuote(logPath)} 2>&1`,
+    `fail() { echo "$1"; printf '%s\\n' "$1" > ${quotedFailure} || true; }`,
     'attempt=0',
     'while [ "$attempt" -lt 120 ]; do',
     `  kill -0 ${pid} 2>/dev/null || break`,
@@ -389,12 +465,17 @@ async function writeSwapScript(options: {
     '  exit 1',
     'fi',
     `rm -rf ${quotedBackup}`,
-    `mv ${quotedTarget} ${quotedBackup}`,
+    `if ! mv ${quotedTarget} ${quotedBackup}; then`,
+    '  fail "Goose could not move its current install aside, so the update was not applied."',
+    ...relaunch.map((line) => `  ${line}`),
+    '  exit 1',
+    'fi',
     // A valid archive can still be packaged without the executable, so the backup is only
     // discarded once the copied payload is confirmed to be a runnable install.
     `if ${copyCommand} && [ -x ${quotedInstalledExe} ]; then`,
     `  rm -rf ${quotedBackup}`,
     'else',
+    '  fail "Goose could not copy the new install."',
     `  rm -rf ${quotedTarget}`,
     `  mv ${quotedBackup} ${quotedTarget}`,
     'fi',
@@ -407,17 +488,13 @@ async function writeSwapScript(options: {
   return { command: '/bin/sh', args: [scriptPath] };
 }
 
-// Node's detached flag becomes DETACHED_PROCESS on Windows, which leaves the child with no
-// console, and powershell.exe exits before its first statement without one. windowsHide still
-// allocates a console without showing a window, and Windows keeps a child alive after its
-// parent exits, so the swap outlives the quit without detaching. POSIX still detaches so the
-// script survives the app's process group going away.
-export function launchSwapScript(swap: SwapCommand): void {
-  const child = spawn(swap.command, swap.args, {
-    detached: process.platform !== 'win32',
-    stdio: 'ignore',
-    windowsHide: true,
-  });
+export async function launchSwapScript(swap: SwapCommand): Promise<void> {
+  if (process.platform === 'win32') {
+    await runCommand(swap.command, swap.args);
+    return;
+  }
+
+  const child = spawn(swap.command, swap.args, { detached: true, stdio: 'ignore' });
   child.unref();
 }
 
@@ -446,6 +523,7 @@ export async function prepareUpdateInstall(options: {
   relaunchPath: string;
   executableRelativePath: string;
   pid: number;
+  failurePath: string;
 }): Promise<SwapCommand> {
   const stagingDir = path.dirname(options.archivePath);
   const extractDir = path.join(stagingDir, 'extracted');
@@ -466,6 +544,7 @@ export async function prepareUpdateInstall(options: {
     relaunchPath: options.relaunchPath,
     executableRelativePath: options.executableRelativePath,
     pid: options.pid,
+    failurePath: options.failurePath,
   });
 }
 
@@ -753,7 +832,9 @@ export class GitHubUpdater {
     }
   }
 
-  async installUpdate(downloadPath: string): Promise<{ success: boolean; error?: string }> {
+  async installUpdate(
+    downloadPath: string
+  ): Promise<{ success: boolean; error?: string; needsPermission: boolean }> {
     try {
       log.info('=== GitHubUpdater: STARTING AUTOMATIC INSTALL ===');
       log.info(`GitHubUpdater: Download path: ${downloadPath}`);
@@ -765,22 +846,32 @@ export class GitHubUpdater {
       );
       log.info(`GitHubUpdater: Install target: ${targetPath}`);
 
+      if (!(await isTargetWritable(targetPath))) {
+        log.error(`GitHubUpdater: Install target is not writable: ${targetPath}`);
+        return {
+          success: false,
+          needsPermission: true,
+          error: `Goose cannot update itself because ${targetPath} or its parent folder is not writable. Move Goose to a folder you can write to, then try again.`,
+        };
+      }
+
       const swap = await prepareUpdateInstall({
         archivePath: downloadPath,
         targetPath,
         relaunchPath,
         executableRelativePath,
         pid: process.pid,
+        failurePath: installFailurePath(),
       });
-
-      launchSwapScript(swap);
+      await launchSwapScript(swap);
 
       log.info('=== GitHubUpdater: SWAP SCRIPT LAUNCHED, app will quit ===');
-      return { success: true };
+      return { success: true, needsPermission: false };
     } catch (error) {
       log.error('GitHubUpdater: Error installing update:', error);
       return {
         success: false,
+        needsPermission: false,
         error: errorMessage(error, 'Unknown error'),
       };
     }
